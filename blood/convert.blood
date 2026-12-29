@@ -1,0 +1,159 @@
+namespace voca
+
+// Align stretches of up to four letters with each ARPABET symbol.
+priv fn align(word: str, names: [str], scores: Map<str, Map<str, f64>>) -> Vec<str> {
+    let n = word.len()
+    let runs = Vec.filled(names.len(), "")
+    if n > 4 * names.len() || std.text.char_count(word) != n { return runs }
+    let best: Vec<f64> = Vec.filled(n + 1, -1.0e18)
+    best[0] = 0.0
+    let trace: Vec<u64> = Vec.filled(names.len() * (n + 1), 0)
+    for j in 0..names.len() {
+        let row: Vec<f64> = Vec.filled(n + 1, -1.0e18)
+        for i in 0..=n {
+            for k in 0..=std.num.min(4, i) {
+                if best[i - k] > -1.0e18 {
+                    let score = -14.0 - 2.0 * std.f64.abs(k.to_f64() - 1.0)
+                    if scores.get_view(names[j]) is .Some(table) {
+                        score = table.get(word[i - k..i]) ?? score
+                    }
+                    if best[i - k] + score > row[i] {
+                        row[i] = best[i - k] + score
+                        trace[j * (n + 1) + i] = k
+                    }
+                }
+            }
+        }
+        best = move row
+    }
+    let end = n
+    for r in 0..names.len() {
+        let j = names.len() - r - 1
+        let k = trace[j * (n + 1) + end]
+        runs[j] = word[end - k..end].clone()
+        end -= k
+    }
+    runs
+}
+
+priv fn settle(mut phones: Vec<u8>) {
+    let primary = false
+    for r in 0..phones.len() {
+        let i = phones.len() - 1 - r
+        if level(phones[i]) == 1 {
+            if primary { phones[i] += 59 }
+            primary = true
+        }
+    }
+    let previous = phones.len()
+    for i in 0..phones.len() {
+        if base(phones[i]) >= 27 {
+            if previous < phones.len() {
+                if level(phones[i]) == 1 && level(phones[previous]) == 2 { phones[previous] -= 118 }
+                if level(phones[i]) == 2 && level(phones[previous]) == 1 { phones[i] -= 118 }
+            }
+            previous = i
+        }
+    }
+}
+
+priv fn arpa(word: str, symbols: [str], scores: Map<str, Map<str, f64>>) -> Vec<u8> {
+    let keys = "P B T D K G F V TH DH S Z SH ZH HH M N NG L R Y W CH JH AE AH AA AO UH UW ER EY AY OY OW AW IH IY EH".split(" ")
+    let codes: Vec<u8> = [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,35,36,37,39,40,41,42,43,44,45,46,47,31,33,34]
+    let names: Vec<str> = []
+    let phones: Vec<u8> = []
+    let marks: Vec<u8> = []
+    for s in symbols {
+        if s.is_empty() { continue }
+        let digit = std.text.is_ascii_digit(s.byte(s.len() - 1))
+        let name = if digit { s[0..s.len() - 1].clone() } else { s.clone() }
+        for i in 0..keys.len() {
+            if keys[i] == name {
+                names.push(name.clone())
+                phones.push(codes[i])
+                marks.push(if s.ends_with("1") { 59 } else if s.ends_with("2") { 118 } else { 0 })
+            }
+        }
+    }
+    let runs = align(word, names, scores)
+    let n = phones.len()
+    phones.push(0)
+    phones.push(0)
+    marks.push(0)
+    marks.push(0)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < n {
+        let p = phones[i]
+        let next = phones[i + 1]
+        let after = phones[i + 2]
+        let prev: u8 = if i == 0 { 0 } else { phones[i - 1] }
+        let mark = marks[i]
+        let letters = runs[i].clone()
+        let v = p
+        if p == 42 {
+            if mark == 0 { v = 29 }
+            if next == 20 { i += 1 }
+            if phones[i + 1] >= 27 { out.push(v + mark)
+                v = 20
+                mark = 0
+            }
+        } else if next == 20 && (p == 37 || p == 39 || p == 31 || p == 33 || p == 34 || p == 40 || p == 41 || p == 44) {
+            let force = letters.contains("oa") || letters.contains("oo") || word.ends_with("ore")
+            v = match p {
+                37 => 50
+                39 => if force { 52 } else { 51 }
+                31 | 33 => 53
+                34 => 54
+                44 => 56
+                _ => 55
+            }
+            if after < 27 { i += 1 }
+            else if v != 55 && v != 56 {
+                let split: Vec<u8> = [37,39,49,31,34]
+                v = split[(v - 50).to_u64()]
+            }
+        } else if p == 44 && marks[i + 1] == 0 && (next == 42 || next == 36) {
+            v = if next == 42 { 56 } else { 57 }
+            i += 1
+        } else if p == 33 && next == 36 && marks[i + 1] == 0 {
+            if mark != 59 && (after == 19 || after == 4 || after == 3) { v = 31 }
+            else { v = 48
+                i += 1
+            }
+        } else if mark == 0 && p == 36 && next == 17 && prev == 3 && after != 3 && out.len() >= 2 && level(out[out.len() - 2]) > 0 {
+            out[out.len() - 1] = 26
+            v = 59
+            i += 1
+        } else if mark == 0 && p == 36 && next == 19 && i > 0 && marks[i + 2] == 0 {
+            v = 58
+            i += 1
+        } else if mark == 0 && (p == 36 || p == 31) {
+            v = if p == 31 { 31 } else { 27 }
+            if next == 18 { v = 31 }
+            else if next == 12 && (prev == 11 || prev == 12 || prev == 13 || prev == 14 || prev == 23 || prev == 24) { v = 30 }
+            else if next == 4 && (prev == 3 || prev == 4) && after == 0 { v = 30 }
+            else if i == 0 && word.starts_with("a") { v = 28 }
+            else if i == 0 && word.starts_with("un") { v = 36 }
+            else if letters.contains("i") || letters == "y" {
+                v = if (next == 3 && after == 33) || (next == 2 && after == 36) { 30 } else { 31 }
+            } else if letters == "e" {
+                v = if next == 24 || (after == 0 && (next == 4 || next == 3)) || word.starts_with("bec") { 31 } else { 27 }
+            } else if letters == "o" || letters == "u" { v = 27 }
+        } else if p == 33 && (mark == 0 || (mark == 118 && next == 0)) {
+            mark = 0
+            v = if next == 0 || ((next == 12 || next == 4) && after == 0) || (next == 31 && after == 18) { 32 } else { 31 }
+        } else if p == 39 && letters == "o" { v = 38 }
+        else if p == 17 && (next == 5 || next == 6) { v = 18 }
+        out.push(v + mark)
+        i += 1
+    }
+    for k in 1..out.len() {
+        if k + 1 < out.len() && out[k] == 3 && (base(out[k - 1]) >= 27 || out[k - 1] == 20) &&
+            base(out[k + 1]) >= 27 && out[k + 1] < 59 && !(out[k + 1] == 27 && k + 2 < out.len() && out[k + 2] == 17) {
+            out[k] = 25
+        }
+    }
+    settle(mut out)
+    out
+}

@@ -1,0 +1,73 @@
+namespace voca
+
+priv fn append_form(mut stem: Vec<u8>, tail: [u8], secondary: bool) {
+    if !stem.is_empty() && !tail.is_empty() {
+        let n = stem.len()
+        let last = base(stem[n - 1])
+        let first = base(tail[0])
+        if first >= 27 {
+            if last >= 50 && last <= 54 {
+                let plain: Vec<u8> = [37, 39, 49, 31, 34]
+                stem[n - 1] = plain[(last - 50).to_u64()] + level(stem[n - 1]) * 59
+                stem.push(20)
+            } else if last == 29 || last == 42 || last == 55 || last == 56 { stem.push(20) }
+            else if last == 3 && n > 1 && (base(stem[n - 2]) >= 27 || stem[n - 2] == 20) && level(tail[0]) == 0 &&
+                !(first == 27 && tail.len() > 1 && tail[1] == 17) { stem[n - 1] = 25 }
+            else if last == 32 && first != 31 { stem[n - 1] -= 1 }
+        } else if last == 32 && (first == 17 || first == 19 || first == 7 || first == 16) { stem[n - 1] -= 1 }
+        else if last == 17 && (first == 5 || first == 6) { stem[n - 1] = 18 }
+    }
+    for code in tail { stem.push(if secondary && level(code) == 1 { code + 59 } else { code }) }
+    settle(mut stem)
+}
+
+priv fn ordinary(e: English, word: str) -> bool {
+    e.dict.contains(word) && (e.dict.contains("${word}s") || e.dict.contains("${word}ed") ||
+        e.dict.contains("${word}ing") || e.dict.contains("${word}es"))
+}
+
+priv fn parts(e: English, word: str) -> Vec<u8> {
+    let prefixes = "under over anti semi non out dis mis un in re pre".split(" ")
+    let weak = "ˌʌ n d ɚ|ˌoʊ v ɚ|ˌæ n t i|s ˌɛ m i|n ˌɑː n|ˌaʊ t|d ɪ s|m ɪ s|ʌ n|ɪ n|ɹ ᵻ|p ɹ ˌiː".split("|")
+    let strong = "d ˌɪ s|m ˌɪ s|ˌʌ n|ˌɪ n|ɹ ˌiː".split("|")
+    for i in 0..prefixes.len() {
+        let size = prefixes[i].len()
+        if word.starts_with(prefixes[i]) && word.len() > size + 2 {
+            if e.dict.get_view(word[size..word.len()]) is .Some(form) {
+                let stressed = false
+                for code in form {
+                    if base(code) >= 27 {
+                        stressed = level(code) == 1
+                        break
+                    }
+                }
+                let p = if !stressed && i >= 6 && i < 11 { parse_ipa(strong[i - 6]) } else { parse_ipa(weak[i]) }
+                append_form(mut p, form.view_of(), false)
+                return p
+            }
+        }
+    }
+    let old = "isation ising ised ises ise yse our ourable ours oured ouring tre tres bre ence ogue mme lled lling ller oul ae enqui".split(" ")
+    let fresh = "ization izing ized izes ize yze or orable ors ored oring ter ters ber ense og am led ling ler ol e inqui".split(" ")
+    for i in 0..old.len() {
+        if word.contains(old[i]) {
+            if e.dict.lookup(word.replace(old[i], fresh[i])) is .Some(p) { return p }
+        }
+    }
+    if word.len() >= 8 && word.len() <= 128 {
+        let cut: u64 = 0
+        let score: u64 = 0
+        for i in 4..(word.len() - 3) {
+            if std.num.min(i, word.len() - i) > score && ordinary(e, word[0..i]) && ordinary(e, word[i..word.len()]) {
+                cut = i
+                score = std.num.min(i, word.len() - i)
+            }
+        }
+        if cut > 0 {
+            let p: Vec<u8> = e.dict.get(word[0..cut]) ?? []
+            if e.dict.get_view(word[cut..word.len()]) is .Some(tail) { append_form(mut p, tail.view_of(), true) }
+            return p
+        }
+    }
+    []
+}

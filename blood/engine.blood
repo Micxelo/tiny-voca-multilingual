@@ -1,0 +1,274 @@
+namespace voca
+
+priv struct English {
+    dict: Map<str, Vec<u8>>
+    alignments: Map<str, Map<str, f64>>
+    network: G2p
+    choices: Homographs
+    phrases: Map<str, Vec<Unit>>
+    functions: Map<str, Unit>
+    letters: Map<str, Vec<u8>>
+    exceptions: std.Set<str>
+    abbreviations: Map<str, Vec<str>>
+    chat: Map<str, str>
+    endings: Map<str, str>
+    units: Map<str, Vec<str>>
+    scanner: regex.Matcher
+}
+
+priv fn rows(w: Weights, name: str) -> Vec<Vec<str>> fails { NotFound, std.Malformed } {
+    let data = w.files.get("phonemizer/${name}.txt")?
+    let lines: Vec<Vec<str>> = []
+    for raw in std.text.from_utf8(data)?.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let fields: Vec<str> = []
+        for s in line.replace("\t", "  ").split("  ") {
+            let field = s.trim()
+            if !field.is_empty() { fields.push(move field) }
+        }
+        if fields.len() >= 2 { lines.push(move fields) }
+    }
+    lines
+}
+
+priv fn english(w: Weights) -> English fails { NotFound, std.Malformed, std.compress.gzip.Error, std.json.Bad, regex.Refused } {
+    let packed = w.files.get("phonemizer/lexicon.packed.gz")?
+    let dict = dictionary(packed)?
+    let data = w.files.get("phonemizer/align.json")?
+    let alignments: Map<str, Map<str, f64>> = std.json.Cursor.new(data).decode()?
+    let homo = w.files.get("phonemizer/homographs.json")?
+    let choices = load_choices(homo, rows(w, "homograph_rules")?)?
+    let phrases: Map<str, Vec<Unit>> = Map.new()
+    let functions: Map<str, Unit> = Map.new()
+    let letters: Map<str, Vec<u8>> = Map.new()
+    let exceptions: std.Set<str> = std.Set.new()
+    let abbreviations: Map<str, Vec<str>> = Map.new()
+    let chat: Map<str, str> = Map.new()
+    let endings: Map<str, str> = Map.new()
+    for row in rows(w, "endings")? { endings.insert(row[0].clone(), row[1].clone()) }
+    let units: Map<str, Vec<str>> = Map.new()
+    for row in rows(w, "letters")? { letters.insert(row[0].clone(), parse_ipa(row[1])) }
+    for row in rows(w, "abbreviations")? { abbreviations.insert(row[0].clone(), row.clone()) }
+    for row in rows(w, "chat")? { chat.insert(row[0].clone(), row[1].clone()) }
+    for row in rows(w, "units")? { units.insert(row[0].clone(), row.clone()) }
+    for table in "function_words phrases exceptions".split(" ") {
+        for row in rows(w, table)? {
+            let key = std.text.lower(row[0])
+            let words = key.split(" ")
+            let kind = if table == "exceptions" { "p" } else { row[1].clone() }
+            let forms = row[if table == "exceptions" { 1 } else { 2 }].split("|")
+            let parts: Vec<Unit> = []
+            for i in 0..forms.len() {
+                let word = if forms.len() == 1 { key.clone() } else { words[i].clone() }
+                let form = forms[i].trim()
+                let phones = if !form.is_empty() && std.text.is_ascii_upper(form.byte(0)) {
+                    arpa(word, std.text.split_whitespace(form), alignments)
+                } else { parse_ipa(form) }
+                let strong: Vec<u8> = if row.len() > 3 { parse_ipa(row[3]) } else { [] }
+                parts.push(Unit { word: move word, phones: move phones, kind: kind.clone(), strong: move strong })
+            }
+            if words.len() > 1 { phrases.insert(move key, move parts) }
+            else if table == "exceptions" {
+                let _ = exceptions.insert(key.clone())
+                dict.insert(move key, parts[0].phones.clone())
+            } else { functions.insert(move key, parts[0].clone()) }
+        }
+    }
+    English { dict: move dict, alignments: move alignments, choices: move choices, network: load_g2p(w)?,
+        phrases: move phrases, functions: move functions, letters: move letters, exceptions: move exceptions,
+        abbreviations: move abbreviations, chat: move chat, units: move units, endings: move endings, scanner: scanner()? }
+}
+
+priv fn plural(mut p: Vec<u8>) {
+    if p.is_empty() { return }
+    let last = base(p[p.len() - 1])
+    if (last >= 11 && last <= 14) || last == 23 || last == 24 { p.push(30) }
+    if last == 1 || last == 3 || last == 5 || last == 7 || last == 9 || last == 26 { p.push(11) }
+    else { p.push(12) }
+}
+
+priv fn spell(e: English, word: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in word.chars() {
+        let letter = ""
+        std.text.push_char(mut letter, c)
+        if e.letters.get_view(letter) is .Some(form) {
+            for i in 0..out.len() { if level(out[i]) == 1 { out[i] += 59 } }
+            for p in form { out.push(p) }
+        }
+    }
+    out
+}
+
+priv fn lookup(e: English, word: str) -> Vec<u8> {
+    if e.dict.lookup(word) is .Some(form) { return form }
+    if word.len() > 256 { return [] }
+    if word.ends_with("'s") && word.len() > 2 {
+        let p = lookup(e, word[0..word.len() - 2])
+        plural(mut p)
+        return p
+    }
+    if std.text.char_count(word) == word.len() {
+        if word.ends_with("leigh") && word.len() >= 7 { return lookup(e, "${word[0..word.len() - 5]}ley") }
+        for suffix in "ies es s ied ed ing ily ly fully lessly ness less ments ment ful ship hood like dom ish able ism ist wards ward age ers er est y".split(" ") {
+            if !word.ends_with(suffix) || word.len() < suffix.len() + 2 { continue }
+            let body = word[0..word.len() - suffix.len()].clone()
+            if suffix == "s" && (word.ends_with("ss") || word.ends_with("us") || word.ends_with("is")) { continue }
+            if suffix == "es" && !"sxzh".contains(body[body.len() - 1..body.len()]) { continue }
+            let stems: Vec<str> = [body.clone(), "${body}e"]
+            if body.ends_with("i") { stems.push("${body[0..body.len() - 1]}y") }
+            if suffix == "ies" || suffix == "ied" || suffix == "ily" { stems = ["${body}y"] }
+            if body.byte(body.len() - 1) == body.byte(body.len() - 2) { stems.push(body[0..body.len() - 1].clone()) }
+            for stem in stems {
+                if e.dict.lookup(stem) is .Some(form) {
+                    let p = form.clone()
+                    if p.is_empty() { continue }
+                    let last = base(p[p.len() - 1])
+                    if suffix == "s" || suffix == "es" || suffix == "ies" { plural(mut p) }
+                    else {
+                        let ending = match suffix {
+                            "ed" | "ied" => if last == 3 || last == 4 || last == 25 { "ᵻ d" }
+                                else if last == 1 || last == 5 || last == 7 || last == 9 || last == 11 || last == 13 || last == 23 { "t" } else { "d" }
+                            "ing" => "ɪ ŋ"
+                            "fully" => "f əl i"
+                            "lessly" => "l ə s l i"
+                            "ments" => "m ə n t s"
+                            "ship" => "ʃ ˌɪ p"
+                            "hood" => "h ˌʊ d"
+                            "like" => "l ˌaɪ k"
+                            "dom" => "d ə m"
+                            "ish" => "ɪ ʃ"
+                            "able" => "ə b əl"
+                            "ism" => "ɪ z ə m"
+                            "ist" => "ɪ s t"
+                            "wards" => "w ɚ d z"
+                            "ward" => "w ɚ d"
+                            "age" => "ɪ dʒ"
+                            "ers" => "ɚ z"
+                            "y" => "i"
+                            "ness" => "n ə s"
+                            "less" => "l ə s"
+                            "ment" => "m ə n t"
+                            "ful" => "f əl"
+                            "er" => "ɚ"
+                            "est" => "ɪ s t"
+                            _ => if last == 58 || last == 19 { "i" } else { "l i" }
+                        }
+                        let tail = parse_ipa(ending)
+                        append_form(mut p, tail, false)
+                    }
+                    settle(mut p)
+                    return p
+                }
+            }
+        }
+        let compound = parts(e, word)
+        if !compound.is_empty() { return compound }
+        for tail in "viruses virus".split(" ") {
+            if word.ends_with(tail) && word.len() > tail.len() + 2 {
+                if e.dict.get_view(tail) is .Some(form) {
+                    let p = lookup(e, word[0..word.len() - tail.len()])
+                    append_form(mut p, form.view_of(), true)
+                    promote(mut p)
+                    return p
+                }
+            }
+        }
+
+    }
+    let symbols = predict(e.network, word)
+    for i in 0..symbols.len() {
+        if symbols[i] != "R" { continue }
+        let adjacent = false
+        for j in (std.num.max(i, 1) - 1)..std.num.min(i + 2, symbols.len()) {
+            let s = symbols[j].clone()
+            if std.text.is_ascii_digit(s.byte(s.len() - 1)) { adjacent = true }
+        }
+        if !adjacent { symbols[i] = "ER0" }
+    }
+    let p = arpa(word, symbols, e.alignments)
+    promote(mut p)
+    for code in p { if base(code) >= 27 { return p } }
+    spell(e, word)
+}
+
+priv fn resolve(e: English, words: [str], i: u64, attached: bool) -> Unit {
+    let raw = words[i].clone()
+    let word = std.text.lower(raw)
+    let phones: Vec<u8> = []
+    if raw.starts_with("~") { phones = parse_ipa(raw[1..raw.len()]) }
+    else if raw.starts_with("*") { phones = spell(e, word) }
+    else if raw.starts_with("{") && raw.ends_with("}") {
+        let text = raw[1..raw.len() - 1].trim()
+        phones = if !text.is_empty() && std.text.is_ascii_upper(text.byte(0)) {
+            arpa("", std.text.split_whitespace(text), e.alignments)
+        } else { parse_ipa(text) }
+    } else if e.functions.lookup(word) is .Some(unit) {
+        let result = unit.clone()
+        result.attach = attached
+        return result
+    } else {
+        let is_plural = word.ends_with("s") && !e.choices.entries.contains(word) && e.choices.plural.contains(word[0..word.len() - 1])
+        let key = if is_plural { word[0..word.len() - 1].clone() } else { word.clone() }
+        if !e.exceptions.contains(word) && e.choices.entries.contains(key) {
+            let start = i
+            let end = i
+            while start > 0 && !terminal(words[start - 1]) { start -= 1 }
+            while end < words.len() && !terminal(words[end]) { end += 1 }
+            if e.choices.entries.get_view(key) is .Some(entry) {
+                phones = choose(e.choices, key, entry, words[start..std.num.min(end + 1, words.len())], i - start, attached)
+                if is_plural { plural(mut phones) }
+            }
+        } else { phones = lookup(e, word) }
+    }
+    Unit { word: move word, phones: move phones, strong: [], attach: attached }
+}
+
+priv fn terminal(s: str) -> bool { s == "." || s == "?" || s == "!" }
+
+priv fn phonemize(e: English, text: str) -> Vec<u8> {
+    let words = normalize(e, text)
+    let marks = MARKS.split(" ")
+    let out: Vec<u8> = []
+    token(mut out, 1, 0)
+    let units: Vec<Unit> = []
+    let i: u64 = 0
+    let attached = false
+    while i < words.len() {
+        let word = words[i].clone()
+        if word == "-" { attached = true
+            i += 1
+            continue
+        }
+        if marks.contains(word) {
+            flush(mut units, mut out)
+            for j in 0..marks.len() {
+                if marks[j] == word && out[out.len() - 3] != j.to_u8() + 5 { token(mut out, j.to_u8() + 5, 0) }
+            }
+            i += 1
+        } else {
+            let size = std.num.min(5, words.len() - i)
+            while size > 1 {
+                let key = std.text.lower(std.text.join(words.slice(i, i + size), " "))
+                if e.phrases.get_view(key) is .Some(parts) {
+                    for part in parts {
+                        let unit = part.clone()
+                        unit.attach = attached
+                        attached = false
+                        units.push(move unit)
+                    }
+                    break
+                }
+                size -= 1
+            }
+            if size == 1 { units.push(resolve(e, words, i, attached)) }
+            i += size
+        }
+        attached = false
+    }
+    flush(mut units, mut out)
+    token(mut out, 2, 0)
+    for j in 0..(out.len() / 3) { if out[j * 3] >= 17 { return out } }
+    []
+}

@@ -1,0 +1,108 @@
+namespace voca
+
+// The one-based packed codes in the dictionary follow js/dizione/symbols.js.
+priv const PHONES: str = "p b t d k ɡ f v θ ð s z ʃ ʒ h m n ŋ l ɹ j w tʃ dʒ ɾ ʔ ə ɐ ɚ ᵻ ɪ i iː ɛ æ ʌ ɑː ɔ ɔː ʊ uː ɜː eɪ aɪ ɔɪ oʊ aʊ iə oː ɑːɹ ɔːɹ oːɹ ɪɹ ɛɹ ʊɹ aɪɚ aɪə əl n̩"
+priv const MARKS: str = ", . ? ! ; : \" ' ( ) — …"
+
+priv struct Unit {
+    word: str
+    phones: Vec<u8>
+    kind: str = "c"
+    strong: Vec<u8>
+    attach: bool = false
+}
+
+priv fn base(code: u8) -> u8 { (code - 1) % 59 + 1 }
+priv fn level(code: u8) -> u8 { (code - 1) / 59 }
+
+priv fn promote(mut phones: Vec<u8>) {
+    let target = phones.len()
+    for i in 0..phones.len() {
+        if level(phones[i]) == 1 { return }
+        if level(phones[i]) == 2 || (target == phones.len() && base(phones[i]) >= 27) { target = i }
+    }
+    if target < phones.len() { phones[target] = base(phones[target]) + 59 }
+}
+
+priv fn stress_clause(mut units: Vec<Unit>) {
+    let primary = false
+    let marked = false
+    for offset in 0..units.len() {
+        let i = units.len() - offset - 1
+        let kind = units[i].kind.clone()
+        let strong = ((kind == "uf" || kind == "pf") && offset == 0) ||
+            ((kind == "ur" || kind == "s" || kind == "si") && !primary)
+        if strong {
+            if units[i].strong.is_empty() { promote(mut units[i].phones) }
+            else { units[i].phones = units[i].strong.clone() }
+        } else if kind == "u" || kind == "uf" || kind == "ur" || (kind == "si" && i > 0) {
+            for j in 0..units[i].phones.len() { units[i].phones[j] = base(units[i].phones[j]) }
+        }
+        for p in units[i].phones {
+            if level(p) == 1 { primary = true }
+            if level(p) != 0 { marked = true }
+        }
+    }
+    if !marked {
+        for offset in 0..units.len() {
+            let i = units.len() - offset - 1
+            promote(mut units[i].phones)
+            for p in units[i].phones { if level(p) == 1 { return } }
+        }
+    }
+}
+
+priv fn link(mut unit: Unit, following: str) {
+    let n = unit.phones.len()
+    if n == 0 { return }
+    let code = unit.phones[n - 1]
+    let last = base(code)
+    let word = unit.word.clone()
+    if last == 27 && (word == "the" || word.ends_with(" the")) { unit.phones[n - 1] = code + 4 }
+    else if last == 27 && (word == "to" || word.ends_with(" to")) { unit.phones[n - 1] = code + 13 }
+    else if following == "and" || following == "or" || following == "if" { return }
+    else if last >= 50 && last <= 55 {
+        let plain: Vec<u8> = [37, 39, 49, 31, 34, 40]
+        unit.phones[n - 1] = plain[(last - 50).to_u64()] + level(code) * 59
+        unit.phones.push(20)
+    } else if last == 29 || last == 42 || last == 56 { unit.phones.push(20) }
+    else if last == 3 && (word == "it" || word == "at") && n > 1 && base(unit.phones[n - 2]) >= 27 {
+        unit.phones[n - 1] = 25
+    }
+}
+
+priv fn flush(mut units: Vec<Unit>, mut out: Vec<u8>) {
+    stress_clause(mut units)
+    let started = false
+    for i in 0..units.len() {
+        if i + 1 < units.len() && !units[i + 1].phones.is_empty() && base(units[i + 1].phones[0]) >= 27 {
+            let next = units[i + 1].word.split(" ")
+            link(mut units[i], next[0])
+        }
+        if !units[i].phones.is_empty() {
+            if started && !units[i].attach { token(mut out, 3, 0) }
+            for code in units[i].phones { token(mut out, base(code) + 16, level(code)) }
+            started = true
+        }
+    }
+    units.clear()
+}
+
+priv fn token(mut out: Vec<u8>, id: u8, stress: u8) {
+    out.push(id)
+    out.push(stress)
+    out.push(if id < 17 { 1 } else if id >= 43 { 2 } else { 0 })
+}
+
+priv fn parse_ipa(text: str) -> Vec<u8> {
+    let inventory = PHONES.split(" ")
+    let out: Vec<u8> = []
+    for part in text.trim().split(" ") {
+        let stress: u8 = if part.starts_with("ˈ") { 59 } else if part.starts_with("ˌ") { 118 } else { 0 }
+        let p = if stress == 0 { part.clone() } else { part[2..part.len()].clone() }
+        for i in 0..inventory.len() {
+            if inventory[i] == p { out.push(i.to_u8() + 1 + stress) }
+        }
+    }
+    out
+}

@@ -1,0 +1,148 @@
+namespace voca
+
+priv const MONTHS: str = "january february march april may june july august september october november december"
+
+priv fn cardinal(n: u64) -> str {
+    let ones = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split(" ")
+    if n < 20 { return ones[n].clone() }
+    if n < 100 {
+        let tens = "twenty thirty forty fifty sixty seventy eighty ninety".split(" ")
+        let name = tens[n / 10 - 2].clone()
+        if n % 10 == 0 { return name }
+        return "$name ${ones[n % 10]}"
+    }
+    let scale: u64 = 100
+    let label = "hundred"
+    for name in "thousand million billion trillion quadrillion quintillion".split(" ") {
+        let next = if scale == 100 { 1000 } else { scale * 1000 }
+        if n < next { break }
+        scale = next
+        label = name.clone()
+    }
+    let value = "${cardinal(n / scale)} $label"
+    if n % scale == 0 { return value }
+    "$value ${cardinal(n % scale)}"
+}
+
+priv fn ordinal(n: u64) -> str {
+    let words = cardinal(n).split(" ")
+    let i = words.len() - 1
+    let w = words[i].clone()
+    words[i] = match w {
+        "one" => "first"
+        "two" => "second"
+        "three" => "third"
+        "five" => "fifth"
+        "eight" => "eighth"
+        "nine" => "ninth"
+        "twelve" => "twelfth"
+        _ => if w.ends_with("y") { "${w[0..w.len() - 1]}ieth" } else { "${w}th" }
+    }
+    std.text.join(words, " ")
+}
+
+priv fn year(n: u64) -> str {
+    if n < 1000 || n > 2999 || (n >= 2000 && n < 2010) || n % 1000 == 0 { return cardinal(n) }
+    let high = cardinal(n / 100)
+    if n % 100 == 0 { return "$high hundred" }
+    if n % 100 < 10 { return "$high oh ${cardinal(n % 100)}" }
+    "$high ${cardinal(n % 100)}"
+}
+
+priv fn digits(s: str) -> str {
+    let parts: Vec<str> = []
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 48 && c <= 57 { parts.push(cardinal(c.to_u64() - 48)) }
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn quantity(n: u64, unit: str) -> str {
+    if n == 1 { return "one $unit" }
+    "${cardinal(n)} ${unit}s"
+}
+
+priv fn figure(raw: str, prev: str, next: str) -> str {
+    let s = raw.replace(",", "")
+    if raw.contains(".") && raw.contains(",") && (raw.find(".") ?? 0) < (raw.find(",") ?? 0) {
+        s = raw.replace(".", "").replace(",", ".")
+    }
+    let months = MONTHS.split(" ")
+    for sep in "/ - .".split(" ") {
+        let fields = s.split(sep)
+        if fields.len() == 3 {
+            let a = std.num.parse_u64(fields[0]) ?? 0
+            let b = std.num.parse_u64(fields[1]) ?? 0
+            let c = std.num.parse_u64(fields[2]) ?? 0
+            let m = if a > 12 || sep == "." { b } else { a }
+            let d = if a > 999 { c } else if a > 12 || sep == "." { a } else { b }
+            let y = if a > 999 { a } else { c }
+            if m > 0 && m <= 12 && d > 0 && d <= 31 && y > 99 {
+                return "${months[m - 1]} ${ordinal(d)} ${year(y)}"
+            }
+        }
+    }
+    if s.contains(":") {
+        let parts = s.split(":")
+        let h = std.num.parse_u64(parts[0]) ?? 0
+        let m = std.num.parse_u64(parts[1]) ?? 0
+        if parts.len() == 3 {
+            let sec = std.num.parse_u64(parts[2]) ?? 0
+            return "${quantity(h, "hour")} , ${quantity(m, "minute")} and ${quantity(sec, "second")}"
+        }
+        if parts[1].len() == 1 || m >= 60 { return "${cardinal(h)} to ${cardinal(m)}" }
+        if m == 0 && h > 12 { return "${cardinal(h)} hundred" }
+        if m == 0 { return "${cardinal(h)} o'clock" }
+        if m < 10 { return "${cardinal(h)} oh ${cardinal(m)}" }
+        return "${cardinal(h)} ${cardinal(m)}"
+    }
+    if s.contains("/") {
+        let parts = s.split("/")
+        let a = std.num.parse_u64(parts[0]) ?? 0
+        let b = std.num.parse_u64(parts[1]) ?? 0
+        if a == 24 && b == 7 { return "twenty four seven" }
+        if a > 0 && b > 0 && (a <= 12 || b <= 12) && a <= 31 && b <= 31 &&
+            "on by from to until before after".split(" ").contains(prev) {
+            let month = if a <= 12 { a } else { b }
+            let day = if a <= 12 { b } else { a }
+            return "${months[month - 1]} ${ordinal(day)}"
+        }
+        if b > 0 && b <= 10 && a < b {
+            if b == 2 { return "one half" }
+            let unit = if b == 4 { "quarter" } else { ordinal(b) }
+            return quantity(a, unit)
+        }
+        return "${cardinal(a)} ${cardinal(b)}"
+    }
+    let currency = if s.starts_with("$") { "dollar" } else if s.starts_with("£") { "pound" } else if s.starts_with("€") { "euro" } else { "" }
+    let parts = s.replace("$", "").replace("£", "").replace("€", "").split(".")
+    let n = std.num.parse_u64(parts[0]) ?? 0
+    if !currency.is_empty() {
+        let major = quantity(n, currency)
+        if parts.len() == 1 { return major }
+        let cents = std.num.parse_u64(parts[1]) ?? 0
+        if parts[1].len() == 1 { cents *= 10 }
+        if cents == 0 { return major }
+        let minor = if currency == "pound" { if cents == 1 { "one penny" } else { "${cardinal(cents)} pence" } } else { quantity(cents, "cent") }
+        if n == 0 { return minor }
+        return "$major and $minor"
+    }
+    if parts.len() > 1 {
+        if (next == "am" || next == "pm") && parts[1].len() == 2 { return "${cardinal(n)} ${cardinal(std.num.parse_u64(parts[1]) ?? 0)}" }
+        let version = parts.len() >= 3 || "version python ios ubuntu v build kernel".split(" ").contains(prev)
+        let result = if parts[0].is_empty() { "" } else { cardinal(n) }
+        for i in 1..parts.len() {
+            let part = parts[i].clone()
+            if version && part.len() == 2 && part.starts_with("0") { result.push(" point oh ${digits(part[1..2])}") }
+            else if version && part.len() == 2 { result.push(" point ${cardinal(std.num.parse_u64(part) ?? 0)}") }
+            else { result.push(" point ${digits(part)}") }
+        }
+        return result
+    }
+    if (s.starts_with("0") && s.len() > 1) || s.len() > 18 { return digits(s) }
+    if months.contains(prev) || months.contains(next) { if n <= 31 { return ordinal(n) } }
+    if n >= 1000 && n <= 2999 && (months.contains(prev) || "in since by from until before after during of year around".split(" ").contains(prev) ||
+        next.is_empty() || MARKS.split(" ").contains(next) || next == "and" || next == "was") { return year(n) }
+    cardinal(n)
+}

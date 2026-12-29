@@ -1,2 +1,5 @@
 /synth
 /.blood/
+/tiny-voca
+/tiny-voca.gguf
+/*.wav

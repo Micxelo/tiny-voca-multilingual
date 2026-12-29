@@ -1,0 +1,27 @@
+namespace voca
+
+// Lexicon entries share a byte prefix with the previous entry. The second
+// stream uses codes 1..59 for phones, plus 59 per level of stress.
+priv fn dictionary(packed: [u8]) -> Map<str, Vec<u8>> fails { std.compress.gzip.Error, std.Malformed } {
+    let data = std.compress.gzip.decompress(packed, 16777216)?
+    if data.len() < 4 { fail std.Malformed { at: 0 } }
+    let count = std.bytes.load_u32_le(data, 0).to_u64()
+    let words: Vec<str> = []
+    let dict: Map<str, Vec<u8>> = Map.new()
+    let item: Vec<u8> = []
+    let pos: u64 = 4
+    for i in 0..(count * 2) {
+        if pos >= data.len() || data[pos].to_u64() > item.len() { fail std.Malformed { at: pos } }
+        item = item.slice(0, data[pos].to_u64())
+        pos += 1
+        while pos < data.len() && data[pos] != 0 {
+            item.push(data[pos])
+            pos += 1
+        }
+        if pos == data.len() { fail std.Malformed { at: pos } }
+        pos += 1
+        if i < count { words.push(std.text.from_utf8(item)?) }
+        else { dict.insert(words[i - count].clone(), item.clone()) }
+    }
+    dict
+}

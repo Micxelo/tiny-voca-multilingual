@@ -34,7 +34,7 @@ priv fn synthesize(model: [Vec<f64>], table: [f64], request: [u8]) -> Vec<f64> {
             }
         }
     }
-    assert owner.len() > 0 && owner.len() <= 3000
+    if owner.is_empty() || owner.len() > 3000 { return [] }
     let positions = linear(place, model, 72)
     for t in 0..owner.len() {
         for i in 0..192 {
@@ -61,9 +61,9 @@ priv fn synthesize(model: [Vec<f64>], table: [f64], request: [u8]) -> Vec<f64> {
     audio
 }
 
-pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn packed_main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     let args = std.os.args()
-    let data = std.sys.Fs.read(args[0])?
+    let data = std.sys.Fs.read(args[1])?
     let model: Vec<Vec<f64>> = []
     let pos: u64 = 0
     for _ in 0..184 {
@@ -76,11 +76,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fa
         }
         model.push(move tensor)
     }
-    let table: Vec<f64> = []
-    for i in 0..65537 {
-        let x = i.to_f64() / 4096.0 - 8.0
-        table.push(0.5 * x * (1.0 + std.f64.erf(x / std.f64.sqrt(2.0))))
-    }
+    let table = gelu_table()
     let runs = data[pos].to_u64()
     pos += 1
     let output: Vec<u8> = []
@@ -100,5 +96,14 @@ pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fa
             }
         }
     }
-    std.sys.Fs.write(args[1], output)?
+    std.sys.Fs.write(args[2], output)?
+}
+
+priv fn gelu_table() -> Vec<f64> {
+    let table: Vec<f64> = []
+    for i in 0..65537 {
+        let x = i.to_f64() / 4096.0 - 8.0
+        table.push(0.5 * x * (1.0 + std.f64.erf(x / std.f64.sqrt(2.0))))
+    }
+    table
 }

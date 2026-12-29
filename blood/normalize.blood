@@ -1,0 +1,278 @@
+namespace voca
+
+priv fn scanner() -> regex.Matcher fails { regex.Refused } {
+    let patterns: Vec<str> = [
+        r"\{[^{}]+\}",
+        r"[0-9]+:[0-9]+:[0-9]+|[0-9]+:[0-9]+,[0-9]{3}",
+        r"[$£€]?[0-9]+(?:\.[0-9]{3})+,[0-9]{1,2}",
+        r"[0-9]{1,4}[-/.][0-9]{1,2}[-/.][0-9]{2,4}|[0-9]+[:/][0-9]+",
+        r"[$£€]?[0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)*|\.[0-9]+",
+        r"(?:[a-zA-Z]\.)+[a-zA-Z]\.?|(?:[A-Z]\. ){1,}[A-Z]\.",
+        r"(?:[a-zA-Z_]+[./])+[a-z]{2,8}",
+        r"n/a|w/o|w/|gr8|b4|g2g|l8r|2day|2nite|2moro",
+        r"'(?:tis|em|twas|til|cause|bout|round|n)|[a-zA-Z]+(?:'[a-zA-Z]+)*|[^\s]"
+    ]
+    let pattern = std.text.join(patterns, "|")
+    regex.Matcher.compile(pattern, regex.CompileOptions {})?
+}
+
+priv fn numeric(s: str) -> bool {
+    !s.is_empty() && (std.text.is_ascii_digit(s.byte(0)) || (s.len() > 1 && s.starts_with("$")) || (s.len() > 3 && s.starts_with("€")) || (s.len() > 2 && s.starts_with("£")) ||
+        (s.starts_with(".") && s.len() > 1))
+}
+
+priv fn normalize(e: English, text: str) -> Vec<str> {
+    let line = strip_math_delimiters(rewrite(text))
+    let spans = regex.find_all(e.scanner, line)
+    let parts: Vec<str> = []
+    for j in 0..spans.len() { parts.push(line[spans[j].lo..spans[j].hi].clone()) }
+    let out: Vec<str> = []
+    let marks = MARKS.split(" ")
+    let initialisms = "IOS US IT AI ID UN EU UK LA AD BC AM PM OS PE PA MA LED SAT RIP ER".split(" ")
+    let capitals: u64 = 0
+    let runs: u64 = 0
+    for part in parts {
+        if part.len() > 1 && std.text.is_ascii_alpha(part.byte(0)) {
+            runs += 1
+            if part == std.text.ascii_upper_str(part) { capitals += 1 }
+        }
+    }
+    let day_first = day_first_dates(parts)
+    let all_caps = runs >= 3 && capitals * 5 >= runs * 3
+    let i: u64 = 0
+    while i < parts.len() {
+        let raw = parts[i].clone()
+        if raw == "+" || raw == "(" || is_digits(raw) {
+            let consumed = number_group(parts, i, mut out)
+            if consumed > 0 {
+                i += consumed
+                continue
+            }
+        }
+        let word = std.text.lower(raw)
+        let prev = if i > 0 { std.text.lower(parts[i - 1]) } else { "" }
+        let next = if i + 1 < parts.len() { std.text.lower(parts[i + 1]) } else { "" }
+        let after = if i + 2 < parts.len() { parts[i + 2].clone() } else { "" }
+        let joined = i > 0 && spans[i - 1].hi == spans[i].lo
+        let number = numeric(prev)
+        let expansion = ""
+        let right_joined = i + 1 < parts.len() && spans[i].hi == spans[i + 1].lo
+        let abbr = if next == "." { abbreviation(e, word, after) } else { "" }
+        let chat = e.chat.get(word) ?? ""
+        let numeral = if i > 0 && raw.len() >= 2 && raw.len() <= 5 && std.text.is_ascii_upper(raw.byte(0)) { roman(raw, parts[i - 1]) } else { "" }
+        if raw == "ET" && (prev == "p.m." || prev == "a.m.") { out.push("*et") }
+        else if !numeral.is_empty() { expansion = numeral.clone() }
+        else if raw.starts_with("{") && raw.ends_with("}") {
+            let inner = raw[1..raw.len() - 1].clone()
+            if inline_phones(inner) {
+                if joined && !out.is_empty() && std.text.is_ascii_alpha(prev.byte(0)) { let _ = out.pop() ?? "" }
+                out.push(raw.clone())
+            } else {
+                out.push("(")
+                for part in normalize(e, inner) { out.push(part.clone()) }
+                out.push(")")
+            }
+        }
+        else if numeric(raw) {
+            let n = std.num.parse_u64(raw) ?? 0
+            let months = MONTHS.split(" ")
+            let slash = raw.split("/")
+            let scale = "thousand million billion trillion k".split(" ").contains(next)
+            if is_digits(raw) && next.len() == 3 && is_digits(next) && !joined && !raw.starts_with("0") && raw.len() <= 3 {
+                let whole = raw.clone()
+                while i + 1 < parts.len() && parts[i + 1].len() == 3 && is_digits(parts[i + 1]) {
+                    i += 1
+                    whole.push(parts[i])
+                }
+                if i + 1 < parts.len() && "$ € £".split(" ").contains(parts[i + 1]) {
+                    i += 1
+                    whole = "${parts[i]}$whole"
+                }
+                expansion = figure(whole, prev, "")
+            } else if next == "," && right_joined && is_digits(after) && after.len() <= 2 && spans[i + 1].hi == spans[i + 2].lo &&
+                (raw.starts_with("£") || raw.starts_with("€") || (i + 3 < parts.len() && (e.units.contains(parts[i + 3]) || "% € £".split(" ").contains(parts[i + 3])))) {
+                let value = "${raw}.$after"
+                i += 2
+                if i + 1 < parts.len() && (parts[i + 1] == "€" || parts[i + 1] == "£") {
+                    i += 1
+                    value = "${parts[i]}$value"
+                }
+                expansion = figure(value, prev, "")
+                if i + 1 < parts.len() && e.units.contains(parts[i + 1]) {
+                    i += 1
+                    if parts[i] == "m" && i + 1 < parts.len() && parts[i + 1] == "²" {
+                        expansion.push(if value == "1.0" { " square meter" } else { " square meters" })
+                        i += 1
+                    } else if e.units.get_view(parts[i]) is .Some(unit) { expansion.push(" ${unit[2]}") }
+                }
+            } else if day_first && slash.len() == 2 && "on by from to until before after".split(" ").contains(prev) {
+                let d = std.num.parse_u64(slash[0]) ?? 0
+                let m = std.num.parse_u64(slash[1]) ?? 0
+                expansion = if d > 0 && d <= 31 && m > 0 && m <= 12 { "${months[m - 1]} ${ordinal(d)}" } else { figure(raw, prev, next) }
+            } else if raw.starts_with("$") && scale {
+                let name = if next == "k" { "thousand" } else { next.clone() }
+                expansion = "${figure(raw[1..raw.len()], prev, next)} $name dollars"
+                i += 1
+            } else if n > 0 && n <= 31 && next == "-" && i + 3 < parts.len() && months.contains(std.text.lower(parts[i + 3])) {
+                expansion = "the ${ordinal(n)}"
+            } else if months.contains(next) && n >= 1 && n <= 31 { expansion = "the ${ordinal(n)} of" }
+            else if n >= 1000 && n <= 2999 && (prev == "," || prev == "-" || next == "-") { expansion = year(n) }
+            else if (next == "s" || (next == "'" && after == "s")) && spans[i].hi == spans[i + 1].lo && n % 10 == 0 && n > 0 {
+                if next == "'" { i += 1 }
+                let decade = year(n)
+                expansion = if decade.ends_with("y") { "${decade[0..decade.len() - 1]}ies" } else { "${decade}s" }
+                i += 1
+            } else if next == "m" && after == "²" { expansion = "${figure(raw, prev, next)} square meters"
+                i += 2
+            } else if next == "€" || next == "£" || next == "$" || next == "eur" {
+                let sign = if next == "eur" { "€" } else { next.clone() }
+                expansion = figure("$sign$raw", prev, "")
+                i += 1
+            } else if next == "1/2" { expansion = "${cardinal(n)} and a half"
+                i += 1
+            } else if (prev == "#" || (prev == "is" && i >= 2 && std.text.lower(parts[i - 2]) == "pin") || prev == "pin" || prev == "code" || prev == "order" || prev == "extension" || prev == "otp" || prev == "id") && raw.len() >= 3 {
+                expansion = digits(raw)
+            } else if (next == "st" || next == "nd" || next == "rd" || next == "th") && spans[i].hi == spans[i + 1].lo {
+                expansion = ordinal(n)
+                i += 1
+                if months.contains(prev) && after == "," && i + 2 < parts.len() && numeric(parts[i + 2]) { i += 1 }
+            } else {
+                let context = if prev == "." && !out.is_empty() { std.text.lower(out[out.len() - 1]) } else { prev.clone() }
+                expansion = figure(raw, context, next)
+                if next == "," && i > 0 && months.contains(context) && numeric(after) { i += 1 }
+                else if next == "°" && (after == "F" || after == "C") {
+                    expansion.push(if after == "F" { " degrees fahrenheit" } else { " degrees celsius" })
+                    i += 2
+                } else if next == "%" { expansion.push(" percent")
+                    i += 1
+                } else if next != "am" && next != "pm" && !next.is_empty() {
+                    let key = if e.units.contains(parts[i + 1]) { parts[i + 1].clone() } else { next.clone() }
+                    if e.units.get_view(key) is .Some(row) {
+                        if row.len() >= 3 && (row.len() < 4 || key == parts[i + 1]) {
+                            let index: u64 = if n == 1 { 1 } else { 2 }
+                            expansion.push(" ${row[index]}")
+                            i += 1
+                            if i + 2 < parts.len() && parts[i + 1] == "." && std.text.is_ascii_lower(parts[i + 2].byte(0)) { i += 1 }
+                        }
+                    }
+                }
+            }
+        } else if raw == "-" {
+            if numeric(next) && !joined { out.push("minus") }
+            else if prev.split(".").len() >= 3 && numeric(next) { out.push("dash") }
+            else if number && numeric(next) { out.push(if after == "=" { "minus" } else { "to" }) }
+            else if prev == "." && after == "." { out.push("to") }
+            else if !joined && (next.is_empty() || spans[i].hi != spans[i + 1].lo) { out.push("—") }
+            else if joined && !number && !numeric(next) && !next.is_empty() && spans[i].hi == spans[i + 1].lo { out.push("-") }
+        } else if word == "x" && number && numeric(next) { out.push("times") }
+        else if raw == "#" && !next.is_empty() && spans[i].hi == spans[i + 1].lo {
+            out.push(if numeric(next) || next.len() == 1 { "number" } else { "hashtag" })
+        }
+        else if raw == "'" && (prev == "'n" || (numeric(next) && after == "s")) {}
+        else if marks.contains(raw) { out.push(raw.clone()) }
+        else if !chat.is_empty() && (raw.len() > 1 || word == raw) && abbr.is_empty() &&
+            (word != "k" || ((prev.is_empty() || marks.contains(prev)) && (next.is_empty() || marks.contains(next)))) {
+            if chat != "-" { expansion = chat.clone() }
+        }
+        else if (word.contains(".") || word.contains("/")) && !word.ends_with(".") && word.len() > 3 &&
+            !word.split(".").filter({ part => part.len() > 1 }).is_empty() {
+            let items = word.replace(".", " dot ").replace("/", " slash ").replace("_", " underscore ").split(" ")
+            let suffix = items[items.len() - 1].clone()
+            let address = e.endings.contains(suffix) || word.contains("/") || prev == "@"
+            for item in items {
+                if item.is_empty() { continue }
+                if !address && item == "dot" { out.push(".") }
+                else if item.len() == 1 || (e.endings.get(item) ?? "") == "letters" { out.push("*$item") }
+                else if numeric(item) { out.push(figure(item, "", "")) }
+                else { out.push(item.clone()) }
+            }
+        } else if word.contains(".") {
+            let letters = word.replace(".", "").replace(" ", "")
+            if letters == "eg" { expansion = "for example" }
+            else if letters == "ie" { expansion = "that is" }
+            else {
+                out.push("*$letters")
+                if word.ends_with(".") && (next.is_empty() || "the he she they i we it a an that this".split(" ").contains(next) && std.text.is_ascii_upper(parts[i + 1].byte(0))) { out.push(".") }
+            }
+        } else if !abbr.is_empty() {
+            expansion = abbr.clone()
+            if !after.is_empty() { i += 1 }
+        } else if (word == "am" || word == "pm") && number { out.push("*$word") }
+        else if word.starts_with("'") { out.push(if e.dict.contains(word) { word.clone() } else { word[1..word.len()].clone() }) }
+        else if std.text.is_ascii_alpha(raw.byte(0)) {
+            let sound = raw != std.text.ascii_upper_str(raw) && (word == "ss" || word == "zz" || word == "sss" || word == "zzz")
+            let threshold = (next == ">" || next == "<") && !right_joined && !after.is_empty() && spans[i + 1].hi == spans[i + 2].lo
+            let named = (label(prev, next) && !threshold) || (numeric(next) && right_joined)
+            let single_letter = raw.len() == 1 && word != "i" && (word != "a" || named)
+            let caps = raw.len() >= 2 && raw.len() <= 5 && raw == std.text.ascii_upper_str(raw)
+            if sound { out.push(if word.starts_with("s") { "~s" } else { "~z" }) }
+            else if word == "mmm" || word == "mmmm" { out.push("mm") }
+            else if single_letter || (caps && ((initialisms.contains(raw) && !all_caps) || !e.dict.contains(word))) { out.push("*$word") }
+            else {
+                let reduced = stretched(e, word)
+                out.push(if reduced == word { raw.clone() } else { reduced.clone() })
+            }
+        } else {
+            expansion = operator_word(parts, i, joined && right_joined)
+        }
+        for piece in std.text.split_whitespace(expansion) { out.push(piece.clone()) }
+        i += 1
+    }
+    out
+}
+
+priv fn fit(e: English, words: [str], mut chunks: Vec<Vec<u8>>) {
+    if words.is_empty() { return }
+    let text = std.text.join(words.to_vec(), " ")
+    let tokens = phonemize(e, text)
+    if tokens.is_empty() { return }
+    if tokens.len() <= 1500 { chunks.push(move tokens)
+        return
+    }
+    if words.len() == 1 { return }
+    let mid = words.len() / 2
+    let start: u64 = 0
+    for i in 0..words.len() {
+        if words[i].ends_with(",") || words[i].ends_with(";") || words[i].ends_with(":") {
+            if i + 1 < words.len() {
+                fit(e, words[start..i + 1], mut chunks)
+                start = i + 1
+            }
+        }
+    }
+    if start == 0 { fit(e, words[0..mid], mut chunks)
+        start = mid
+    }
+    fit(e, words[start..words.len()], mut chunks)
+}
+
+priv fn utterances(e: English, text: str) -> Vec<Vec<u8>> {
+    let chunks: Vec<Vec<u8>> = []
+    let words = std.text.split_whitespace(text)
+    if words.is_empty() { return chunks }
+    let last = words.len() - 1
+    let tail = words[last].clone()
+    let end = tail.len()
+    while end > 0 {
+        let at = std.text.char_start_before(tail, end)
+        if !"\"'”’)]»".contains(tail[at..end]) { break }
+        end = at
+    }
+    if end > 0 && !".!?…,;:".contains(tail[std.text.char_start_before(tail, end)..end]) { words[last].push(".") }
+    let abbr = "mr. mrs. ms. dr. prof. sr. jr. st. vs. etc. no. inc. ltd. co. e.g. i.e. a.m. p.m.".split(" ")
+    let start: u64 = 0
+    for i in 0..last {
+        let w = std.text.lower(words[i])
+        if abbr.contains(w) || (w.ends_with(".") && (w.len() == 2 || w.ends_with(".s.") || w.ends_with(".k."))) { continue }
+        if w.ends_with("\"") || w.ends_with("'") || w.ends_with(")") || w.ends_with("]") { w = w[0..w.len() - 1].clone() }
+        let next = words[i + 1].clone()
+        let at: u64 = if next.starts_with("\"") || next.starts_with("'") || next.starts_with("(") || next.starts_with("[") { 1 } else { 0 }
+        if next.len() > at && (std.text.is_ascii_upper(next.byte(at)) || std.text.is_ascii_digit(next.byte(at))) &&
+            (w.ends_with(".") || w.ends_with("?") || w.ends_with("!") || w.ends_with("…")) {
+            fit(e, words[start..i + 1], mut chunks)
+            start = i + 1
+        }
+    }
+    fit(e, words[start..words.len()], mut chunks)
+    chunks
+}

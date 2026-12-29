@@ -1,0 +1,130 @@
+namespace voca
+
+priv fn vector(tokens: [u8]) -> str {
+    if tokens.is_empty() { return "-\t-" }
+    let ids = ""
+    let stress = ""
+    for i in 0..(tokens.len() / 3) {
+        std.text.push_hex_u64(mut ids, tokens[3 * i].to_u64(), 2)
+        stress.push("${tokens[3 * i + 1]}")
+    }
+    "${ids}\t$stress"
+}
+
+priv fn vectors(e: English, path: str) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let lines = std.sys.Fs.read_text(path)?.lines()
+    let total: u64 = 0
+    let wrong: u64 = 0
+    let ready = false
+    for line in lines {
+        if line.is_empty() { ready = true
+            continue
+        }
+        if !ready { continue }
+        let fields = line.split("\t")
+        if fields.len() != 3 { fail std.Malformed { at: total } }
+        let got = vector(phonemize(e, fields[0]))
+        total += 1
+        if got != "${fields[1]}\t${fields[2]}" {
+            wrong += 1
+            if wrong <= 5 { std.sys.Stdio.write_out("${fields[0]}\n$got\n")? }
+        }
+    }
+    if total == 0 { fail std.Malformed { at: 0 } }
+    std.sys.Stdio.write_out("$path  $total texts, $wrong differ\n")?
+    wrong
+}
+
+priv fn write_wave(path: str, samples: [f64]) needs { std.sys.Fs } fails { std.sys.IoError, audio.Error } {
+    let peak: f64 = 0.99
+    for x in samples { peak = std.num.max(peak, std.f64.abs(x)) }
+    let pcm: Vec<i16> = []
+    for x in samples {
+        let value = single(x * (0.99 / peak))
+        pcm.push(std.f64.floor(value * 32767.0 + 0.5).to_i16())
+    }
+    std.sys.Fs.write(path, audio.encode_wav_pcm16(pcm, 24000, 1)?)?
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, NotFound, std.compress.gzip.Error, std.json.Bad, regex.Refused, audio.Error } {
+    let args = std.os.args()
+    if args.len() == 3 && args[0] == "--packed" {
+        packed_main()?
+        return 0
+    }
+    let model = "tiny-voca.gguf"
+    let voice = "M2"
+    let output = "tiny-voca.wav"
+    let texts: Vec<str> = []
+    let check = false
+    let tokens = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--help" {
+            std.sys.Stdio.write_out("tiny-voca [--model FILE] [--voice F2|M2] [--output WAV] TEXT\ntiny-voca [--model FILE] --tokens TEXT\ntiny-voca [--model FILE] --vectors FILE.tsv ...\n")?
+            return 0
+        }
+        if arg == "--vectors" { check = true }
+        else if arg == "--tokens" { tokens = true }
+        else if arg == "--voice" || arg == "--model" || arg == "--output" {
+            i += 1
+            if i >= args.len() { std.sys.Stdio.eprintln("missing value for $arg")
+                return 2
+            }
+            if arg == "--voice" { voice = args[i].clone() }
+            else if arg == "--model" { model = args[i].clone() }
+            else { output = args[i].clone() }
+        } else if arg.starts_with("--") {
+            std.sys.Stdio.eprintln("usage: tiny-voca [--model FILE] [--voice F2|M2] [--output WAV] [--tokens] TEXT")
+            return 2
+        } else { texts.push(move arg) }
+        i += 1
+    }
+    if texts.is_empty() || (voice != "M2" && voice != "F2") {
+        std.sys.Stdio.eprintln("expected text and voice M2 or F2")
+        return 2
+    }
+    if !std.sys.Fs.exists(model)? {
+        std.sys.Stdio.eprintln("model file missing, use --model path/to/tiny-voca-js.gguf")
+        return 2
+    }
+    if !tokens && !check && output == model {
+        std.sys.Stdio.eprintln("the output and model must have different paths")
+        return 2
+    }
+    let weights = load_weights(std.sys.Fs.read(model)?)?
+    let e = english(weights)?
+    if check {
+        let wrong: u64 = 0
+        for path in texts { wrong += vectors(e, path)? }
+        return if wrong == 0 { 0 } else { 1 }
+    }
+    let text = std.text.join(texts, " ")
+    if tokens {
+        std.sys.Stdio.write_out("${vector(phonemize(e, text))}\n")?
+        return 0
+    }
+    let table = gelu_table()
+    let samples: Vec<f64> = []
+    let chunks = utterances(e, text)
+    for j in 0..chunks.len() {
+        let request: Vec<u8> = [if voice == "M2" { 1 } else { 0 }]
+        request.push_u32_le(j.to_u32())
+        for v in chunks[j] { request.push(v) }
+        let wave = synthesize(weights.layers, table, request)
+        if wave.is_empty() {
+            std.sys.Stdio.eprintln("empty or too long after duration prediction, try a shorter sentence")
+            return 1
+        }
+        for x in wave { samples.push(x) }
+    }
+    if samples.is_empty() {
+        std.sys.Stdio.eprintln("nothing to pronounce")
+        return 1
+    }
+    write_wave(output, samples)?
+    std.sys.Stdio.write_out("$output  ${samples.len()} samples at 24000 Hz\n")?
+    0
+}

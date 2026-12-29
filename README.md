@@ -83,6 +83,13 @@ node js/say.mjs "Hello! This is tiny voca." --voice M2 --output hello.wav
 
 See [js/README.md](js/README.md).
 
+## Blood
+
+The experimental [Blood runtime](blood/README.md) reads the same GGUF as
+the JavaScript demo and writes a WAV from English text in one native
+executable. It includes a port of Dizione. Some pronunciations still
+differ from Python, especially on mixed symbols and identifiers.
+
 ## Training
 
 ```bash

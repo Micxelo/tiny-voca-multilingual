@@ -1,0 +1,65 @@
+namespace voca
+
+test "mixed signs in a Q8_0 block" {
+    let data: Vec<u8> = Vec.filled(34, 0)
+    data[1] = 56
+    data[2] = 127
+    data[3] = 128
+    data[33] = 255
+    let values = unpack(data, 8) ?? []
+    assert values.len() == 32
+    assert values[0] == 63.5
+    assert values[1] == -64.0
+    assert values[31] == -0.5
+}
+
+test "calendar, ordinal and money readings" {
+    assert year(2005) == "two thousand five"
+    assert year(1905) == "nineteen oh five"
+    assert ordinal(121) == "one hundred twenty first"
+    assert figure("12/09/2026", "on", "") == "december ninth twenty twenty six"
+    assert figure("$1,250.50", "", "") == "one thousand two hundred fifty dollars and fifty cents"
+    assert figure("$0.01", "", "") == "one cent"
+}
+
+test "the before a vowel and the final stress of a weak pronoun" {
+    let units: Vec<Unit> = []
+    units.push(Unit { word: "the", phones: parse_ipa("ð ə"), strong: [], kind: "u" })
+    units.push(Unit { word: "I", phones: parse_ipa("aɪ"), strong: [], kind: "uf" })
+    let out: Vec<u8> = []
+    flush(mut units, mut out)
+    assert vector(out) == "1a2f033c\t0001"
+}
+
+test "packed phones distinguish both stress levels" {
+    let p = parse_ipa("h ə l ˌoʊ ˈɪ")
+    assert p.len() == 5
+    assert base(p[3]) == 46 && level(p[3]) == 2
+    assert base(p[4]) == 31 && level(p[4]) == 1
+}
+
+test "inflected stems retain the plural sound" {
+    let s = parse_ipa("k ˈæ t")
+    plural(mut s)
+    assert s == parse_ipa("k ˈæ t s")
+    let z = parse_ipa("b ˈʌ s")
+    plural(mut z)
+    assert z == parse_ipa("b ˈʌ s ᵻ z")
+}
+
+test "math delimiters and prices are distinct" {
+    assert strip_math_delimiters(r"Pay $1.25, set $x=5$, then pay $8.") == "Pay $1.25, set x=5, then pay $8."
+}
+
+test "phone groups keep leading zeros" {
+    let input = "call 555 - 0147".split(" ")
+    let out: Vec<str> = []
+    assert number_group(input, 1, mut out) == 3
+    assert std.text.join(out, " ") == "five five five , oh one four seven"
+}
+
+test "plain numeric ranges are not phone numbers" {
+    let input = "from 2019 - 2021".split(" ")
+    let out: Vec<str> = []
+    assert number_group(input, 1, mut out) == 0
+}

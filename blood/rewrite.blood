@@ -1,0 +1,165 @@
+namespace voca
+
+// Keep inline transcriptions intact when folding common Latin spellings.
+priv fn rewrite(text: str) -> str {
+    let line = text.replace("’", "'").replace("‘", "'").replace("“", "\"").replace("”", "\"")
+    line = line.replace("...", "…").replace("--", "—").replace("–", "—")
+    line = line.replace("https://", "").replace("http://", "").replace("www.", "")
+    line = line.replace("!=", "≠").replace(">=", "≥").replace("<=", "≤")
+    line = line.replace("Ph.D.", "P.H.D.").replace("iOS", "IOS").replace("macOS", "mac-OS")
+    line = line.replace(":-)", " ").replace(":-(", " ").replace(":))", " ").replace(":)", " ").replace(":(", " ")
+    line = line.replace(";-)", " ").replace(";)", " ").replace(":-D", " ").replace(":D", " ").replace(":P", " ")
+    line = line.replace("^_^", " ").replace(" <3 ", " ").replace(" =(", " ").replace("=)", " ")
+    if line.ends_with(" <3") { line = line[0..line.len() - 3].clone() }
+    if std.text.char_count(line) == line.len() { return line }
+    let out = ""
+    let inline = false
+    for c in line.chars() {
+        let ch = ""
+        std.text.push_char(mut ch, c)
+        if ch == "{" { inline = true }
+        if ch == "}" { inline = false }
+        if inline || ch.len() == 1 { out.push(ch)
+            continue
+        }
+        let value = match ch {
+            "é" | "è" | "ê" | "ë" => "e"
+            "à" | "á" | "â" | "ä" | "å" | "ã" => "a"
+            "ü" | "ú" | "ù" | "û" => "u"
+            "ï" | "î" | "í" | "ì" | "İ" => "i"
+            "ô" | "ò" | "ó" | "ö" | "õ" | "ø" => "o"
+            "ñ" => "n"
+            "ç" => "c"
+            "æ" => "ae"
+            "œ" => "oe"
+            "ſ" | "š" => "s"
+            "ß" => "ss"
+            "٠" => "0"
+            "١" => "1"
+            "٢" => "2"
+            "٣" => "3"
+            "٤" => "4"
+            "٥" => "5"
+            "٦" => "6"
+            "٧" => "7"
+            "٨" => "8"
+            "٩" => "9"
+            _ => ch.clone()
+        }
+        out.push(value)
+    }
+    out
+}
+
+priv fn operator_word(parts: [str], i: u64, tight: bool) -> str {
+    let op = parts[i].clone()
+    let prev = if i > 0 { std.text.lower(parts[i - 1]) } else { "" }
+    let next = if i + 1 < parts.len() { std.text.lower(parts[i + 1]) } else { "" }
+    let before = if i > 1 { std.text.lower(parts[i - 2]) } else { "" }
+    let comparison = match op {
+        ">" => "greater than"
+        "<" => "less than"
+        "≥" => "greater than or equal to"
+        "≤" => "less than or equal to"
+        "≠" => "not equal to"
+        _ => ""
+    }
+    if !comparison.is_empty() {
+        let left = numeric(prev) || (prev.len() == 1 && std.text.is_ascii_alpha(prev.byte(0)))
+        let right = numeric(next) || (next.len() == 1 && std.text.is_ascii_alpha(next.byte(0)))
+        if (op == "<" || op == ">") && tight && !numeric(prev) && !numeric(next) && !(left && right) { return "" }
+        let openers = "if elif while when whenever where whether that because since as and or but so then think thinks thought know knows say says said suppose assume means implies hence thus therefore although though unless until once else also clearly obviously indeed here now again first next finally similarly otherwise however moreover".split(" ")
+        if left && right && (before.is_empty() || !std.text.is_ascii_alpha(before.byte(0)) || openers.contains(before)) {
+            return "is $comparison"
+        }
+        return comparison
+    }
+    match op {
+        "=" => "equals"
+        "≈" => "approximately"
+        "π" => "pi"
+        "∞" => "infinity"
+        "√" => "square root of"
+        "©" => "copyright"
+        "§" => "section"
+        "±" => "plus or minus"
+        "÷" => "divided by"
+        "×" => "times"
+        "−" => "minus"
+        "&" => "and"
+        "@" => "at"
+        "+" => "plus"
+        "%" => "percent"
+        "°" => "degrees"
+        "²" => "squared"
+        "³" => "cubed"
+        "¢" => "cents"
+        "½" => if numeric(prev) { "and a half" } else { "one half" }
+        "¼" => if numeric(prev) { "and a quarter" } else { "one quarter" }
+        "¾" => if numeric(prev) { "and three quarters" } else { "three quarters" }
+        "[" | "{" => "("
+        "]" | "}" => ")"
+        _ => ""
+    }
+}
+
+priv fn label(prev: str, next: str) -> bool {
+    let ops = "= + < > ≤ ≥ ≠ × ÷ ≈ ^".split(" ")
+    ops.contains(next) || ops.contains(prev) || prev == "(" || "plan option class grade team type point model group vitamin".split(" ").contains(prev)
+}
+
+priv fn abbreviation(e: English, word: str, following: str) -> str {
+    let title = !following.is_empty() && std.text.is_ascii_upper(following.byte(0))
+    if word == "no" && following == "on" { return "number" }
+    if word == "dr" { return if title { "doctor" } else { "drive" } }
+    if word == "st" { return if title { "saint" } else { "street" } }
+    if word == "est" && following == "time" { return "estimated" }
+    if e.abbreviations.get_view(word) is .Some(row) {
+        if row[1] == "number" && !numeric(following) && following != "no" { return "" }
+        if row[1] == "title" && !title && word != "mr" && word != "mrs" { return "" }
+        return row[2].clone()
+    }
+    ""
+}
+
+priv fn inline_phones(s: str) -> bool {
+    let parts = std.text.split_whitespace(s)
+    if parts.len() < 2 { return false }
+    let inventory = PHONES.split(" ")
+    let vowel = false
+    for p in parts {
+        if p.ends_with("1") || p.ends_with("0") || p.ends_with("2") {
+            if !std.text.is_ascii_upper(p.byte(0)) { return false }
+            vowel = true
+        } else if p.starts_with("ˈ") || p.starts_with("ˌ") { vowel = true }
+        else if inventory.contains(p) {
+            let codes = parse_ipa(p)
+            if codes[0] >= 27 { vowel = true }
+        } else if !std.text.is_ascii_upper(p.byte(0)) { return false }
+    }
+    vowel
+}
+
+// A paired dollar sign before a variable or expression marks inline math.
+// Currency amounts with a leading digit keep their sign.
+priv fn strip_math_delimiters(text: str) -> str {
+    if !text.contains("$") { return text.clone() }
+    let start: u64 = 0
+    let result = ""
+    while start < text.len() {
+        let at = text.find_from("$", start) ?? text.len()
+        result.push(text[start..at])
+        if at == text.len() { break }
+        start = at + 1
+        if start < text.len() && (std.text.is_ascii_alpha(text.byte(start)) || text.byte(start) == 40 || text.byte(start) == 92) {
+            let end = text.find_from("$", start) ?? text.len()
+            if end < text.len() {
+                result.push(text[start..end])
+                start = end + 1
+                continue
+            }
+        }
+        result.push("$")
+    }
+    result
+}

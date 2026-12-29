@@ -1,0 +1,113 @@
+namespace voca
+
+priv struct Weights {
+    layers: Vec<Vec<f64>>
+    g2p: Map<str, Vec<f64>>
+    files: Map<str, Vec<u8>>
+}
+
+priv fn embedded(data: [u8]) -> Map<str, Vec<u8>> fails { std.Malformed } {
+    let .Some(names) = gguf.get_array_info(data, "audiocpp.embedded_files.names") else { fail std.Malformed { at: 0 } }
+    let .Some(offsets) = gguf.get_array_info(data, "audiocpp.embedded_files.offsets") else { fail std.Malformed { at: 0 } }
+    let .Some(blob) = gguf.get_array_info(data, "audiocpp.embedded_files.data") else { fail std.Malformed { at: 0 } }
+    if names.elem_type.to_u32() != 8 || offsets.elem_type.to_u32() != 10 || blob.elem_type.to_u32() != 0 || offsets.count != names.count + 1 {
+        fail std.Malformed { at: names.data_offset }
+    }
+    let files: Map<str, Vec<u8>> = Map.new()
+    let pos = names.data_offset
+    for i in 0..names.count {
+        let size = std.bytes.load_u64_le(data, pos)
+        pos += 8
+        let name = std.text.from_utf8_slice(data[pos..pos + size])?
+        pos += size
+        let start = std.bytes.load_u64_le(data, offsets.data_offset + 8 * i)
+        let end = std.bytes.load_u64_le(data, offsets.data_offset + 8 * i + 8)
+        if start > end || end > blob.count { fail std.Malformed { at: pos } }
+        files.insert(move name, data[blob.data_offset + start..blob.data_offset + end].to_vec())
+    }
+    files
+}
+
+priv fn unpack(data: [u8], kind: u32) -> Vec<f64> fails { std.Malformed } {
+    let values: Vec<f64> = []
+    if kind == 0 {
+        for i in 0..(data.len() / 4) {
+            values.push(std.f32.from_bits(std.bytes.load_u32_le(data, i * 4)).to_f64())
+        }
+    } else if kind == 8 {
+        for i in 0..(data.len() / 34) {
+            let scale = std.f16.from_bits(std.bytes.load_u16_le(data, i * 34)).to_f64()
+            for j in 0..32 {
+                let code = data[i * 34 + 2 + j].to_f64()
+                values.push(scale * (if code >= 128.0 { code - 256.0 } else { code }))
+            }
+        }
+    } else { fail std.Malformed { at: 0 } }
+    values
+}
+
+priv fn stack_names(mut names: Vec<str>, prefix: str, count: u64) {
+    let parts: Vec<str> = ["norm1", "attention.qkv", "attention.out", "norm2", "depthwise", "expand", "project"]
+    for i in 0..count {
+        for part in parts { names.push("${prefix}.blocks.${i}.$part") }
+    }
+    names.push("${prefix}.norm")
+}
+
+// The DSP and layer widths are fixed by the released v1 model.
+priv fn validate_config(data: [u8]) fails { std.json.Bad, std.Malformed } {
+    let model = std.json.Cursor.new(data).field("model")?
+    let keys = "sample_rate hop vocab_size channels heads feedforward kernel encoder_layers prosody_layers acoustic_layers predictor_channels synth_fft synth_hop noise_fft noise_hop cep_causal cep_anti noise_cep pitch_reference_hz f0_min f0_max".split(" ")
+    let expected: Vec<f64> = [24000.0,256.0,76.0,192.0,4.0,640.0,7.0,4.0,2.0,5.0,128.0,512.0,128.0,256.0,64.0,80.0,16.0,32.0,200.0,50.0,600.0]
+    for i in 0..keys.len() {
+        if model.field(keys[i])?.as_f64()? != expected[i] { fail std.Malformed { at: model.offset() } }
+    }
+    let voices: Vec<str> = model.field("speakers")?.decode()?
+    if voices.len() != 2 || voices[0] != "F2" || voices[1] != "M2" || model.field("harmonic_limit")?.as_f64()? != 0.47 {
+        fail std.Malformed { at: model.offset() }
+    }
+}
+
+priv fn load_weights(data: [u8]) -> Weights fails { std.Malformed, NotFound, std.json.Bad } {
+    let info = gguf.inspect(data, data.len())
+    if !info.is_ok() { fail std.Malformed { at: 0 } }
+    let files = embedded(data)?
+    let config = files.get("config.json")?
+    validate_config(config)?
+    let tensors: Map<str, Vec<f64>> = Map.new()
+    let g2p: Map<str, Vec<f64>> = Map.new()
+    let iter = gguf.TensorIter.new(info)
+    while iter.remaining() > 0 {
+        let .Some(t) = iter.next(data) else { fail std.Malformed { at: 0 } }
+        let .Some(name) = t.name.to_str(data) else { fail std.Malformed { at: 0 } }
+        let at = info.data_offset + t.offset
+        let values = unpack(data[at..at + t.byte_len], t.elem_type)?
+        if name.starts_with("g2p/") { g2p.insert(name[4..name.len()].clone(), move values) }
+        else { tensors.insert(move name, move values) }
+    }
+    let names: Vec<str> = ["tokens", "stress", "voices", "frame_voices"]
+    stack_names(mut names, "encoder", 4)
+    names.push("duration.conv1")
+    names.push("duration.norm1")
+    names.push("duration.conv2")
+    names.push("duration.norm2")
+    names.push("duration.out")
+    names.push("frame_position")
+    stack_names(mut names, "prosody_stack", 2)
+    names.push("prosody_head")
+    names.push("prosody_projection")
+    stack_names(mut names, "acoustic_stack", 5)
+    names.push("vocoder.harmonic")
+    names.push("vocoder.noise")
+    let layers: Vec<Vec<f64>> = []
+    for i in 0..names.len() {
+        let name = "model/${names[i]}"
+        let .Some(w) = tensors.remove("${name}.weight") else { fail NotFound {} }
+        layers.push(move w)
+        if i >= 4 {
+            let .Some(b) = tensors.remove("${name}.bias") else { fail NotFound {} }
+            layers.push(move b)
+        }
+    }
+    Weights { layers: move layers, g2p: move g2p, files: move files }
+}

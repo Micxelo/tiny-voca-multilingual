@@ -1,0 +1,176 @@
+namespace voca
+
+@derive(std.Json)
+priv struct Sense {
+    id: str
+    phones: str
+    role: str
+}
+
+@derive(std.Json)
+priv struct Score {
+    bias: f64
+    weights: Map<str, f64>
+}
+
+priv struct Choice {
+    senses: Vec<Sense>
+    models: Vec<Score>
+    pooled: bool
+}
+
+priv struct Homographs {
+    entries: Map<str, Choice>
+    shared: Score
+    plural: Vec<str>
+    tags: Map<str, str>
+    rules: Map<str, Vec<Vec<str>>>
+}
+
+priv fn load_choices(data: [u8], rules: [Vec<str>]) -> Homographs fails { std.json.Bad, std.Malformed } {
+    let root = std.json.Cursor.new(data)
+    let shared: Score = root.field("pooled")?.decode()?
+    let plural: Vec<str> = root.field("plural_bases")?.decode()?
+    let entries: Map<str, Choice> = Map.new()
+    let words = root.field("words")?
+    while words.next_field()? is .Some(field) {
+        let word = std.text.from_utf8_slice(field.key_raw)?
+        let senses: Vec<Sense> = field.value.field("senses")?.decode()?
+        let model = field.value.field("model")?
+        let pooled = model.field("kind")?.as_str()? == "noun-verb"
+        let models: Vec<Score> = []
+        if pooled {
+            models.push(Score { bias: model.field("bias")?.as_f64()?, weights: model.field("weights")?.decode()? })
+        } else {
+            for i in 0..senses.len() {
+                models.push(Score { bias: model.field("bias")?.index(i)?.as_f64()?, weights: model.field("weights")?.index(i)?.decode()? })
+            }
+        }
+        entries.insert(move word, Choice { senses: move senses, models: move models, pooled: pooled })
+    }
+    let by_word: Map<str, Vec<Vec<str>>> = Map.new()
+    for row in rules {
+        let list: Vec<Vec<str>> = by_word.remove(row[0]) ?? []
+        list.push(row.clone())
+        by_word.insert(row[0].clone(), move list)
+    }
+    Homographs { entries: move entries, shared: move shared, plural: move plural, tags: tags(), rules: move by_word }
+}
+
+priv fn tag(h: Homographs, raw: str) -> str {
+    if raw == "<s>" || raw == "</s>" { return raw.clone() }
+    if raw.is_empty() || !std.text.is_ascii_alpha(raw.byte(0)) { return "PUNCT" }
+    let word = std.text.lower(raw)
+    if h.tags.lookup(word) is .Some(t) { return t }
+    if word.len() > 3 {
+        if word.ends_with("'s") { return "POS" }
+        if word.ends_with("ly") { return "LY" }
+        if word.ends_with("ing") && word.len() > 4 { return "ING" }
+        if word.ends_with("ed") { return "ED" }
+        if word.ends_with("s") && !word.ends_with("ss") { return "S" }
+    }
+    if std.text.is_ascii_upper(raw.byte(0)) { "CAP" } else { "W" }
+}
+
+priv fn condition(h: Homographs, rule: str, words: [str], i: u64, joined: bool) -> bool {
+    let pair = rule.trim().split(":")
+    let key = pair[0].clone()
+    if key == "first" { return i == 0 }
+    if pair.len() < 2 { return false }
+    let allowed = std.text.split_whitespace(pair[1])
+    if key == "joined" { return joined && i > 0 && allowed.contains(std.text.lower(words[i - 1])) }
+    if key == "next" { return allowed.contains(if i + 1 == words.len() { "</s>" } else { std.text.lower(words[i + 1]) }) }
+    if key == "near" {
+        for j in (std.num.max(i, 6) - 6)..std.num.min(i + 7, words.len()) {
+            if allowed.contains(std.text.lower(words[j])) { return true }
+        }
+        return false
+    }
+    for d in 1..=std.num.min(i, 5) {
+        let t = tag(h, words[i - d])
+        if t == "ADV" || t == "NEG" || t == "LY" { continue }
+        if key == "aux" && (t == "SUBJ" || t == "OBJ" || t == "DET" || t == "POSS") { continue }
+        let w = std.text.lower(words[i - d])
+        if w.ends_with("'ll") { return allowed.contains("will") }
+        if w.ends_with("'ve") { return allowed.contains("have") }
+        return allowed.contains(w)
+    }
+    allowed.contains("<s>")
+}
+
+priv fn weigh(model: Score, features: [str]) -> f64 {
+    let sum: f64 = 0.0
+    for key in features { sum += model.weights.get(key) ?? 0.0 }
+    model.bias + sum
+}
+
+priv fn choose(h: Homographs, word: str, entry: Choice, words: [str], i: u64, joined: bool) -> Vec<u8> {
+    if h.rules.get_view(word) is .Some(rules) {
+        for rule in rules {
+            let ok = true
+            for c in rule[2].split(";") {
+                if !condition(h, c, words, i, joined) { ok = false }
+            }
+            if ok {
+                for s in entry.senses { if s.id == rule[1] { return parse_ipa(s.phones) } }
+            }
+        }
+    }
+    let p1 = if i > 0 { words[i - 1].clone() } else { "<s>" }
+    let p2 = if i > 1 { words[i - 2].clone() } else { "<s>" }
+    let n1 = if i + 1 < words.len() { words[i + 1].clone() } else { "</s>" }
+    let n2 = if i + 2 < words.len() { words[i + 2].clone() } else { "</s>" }
+    let a = tag(h, p1)
+    let b = tag(h, p2)
+    let c = tag(h, n1)
+    let d = tag(h, n2)
+    let features: Vec<str> = ["tp1=$a", "tp2=$b", "tn1=$c", "tn2=$d", "tp2p1=$b+$a", "tp1n1=$a+$c", "tn1n2=$c+$d"]
+    if i == 0 { features.push("first") }
+    else if std.text.is_ascii_upper(words[i].byte(0)) { features.push("cap") }
+    let shared = weigh(h.shared, features)
+    features.push("p1=${std.text.lower(p1)}")
+    features.push("p2=${std.text.lower(p2)}")
+    features.push("n1=${std.text.lower(n1)}")
+    features.push("n2=${std.text.lower(n2)}")
+    let nearby: Vec<str> = []
+    for j in (std.num.max(i, 6) - 6)..std.num.min(i + 7, words.len()) {
+        let w = std.text.lower(words[j])
+        if w != std.text.lower(words[i]) && !w.is_empty() && std.text.is_ascii_alpha(w.byte(0)) && !nearby.contains(w) {
+            nearby.push(move w)
+        }
+    }
+    nearby.sort()
+    for w in nearby { features.push("w=$w") }
+    let best: u64 = 0
+    let high: f64 = -1.0e18
+    for j in 0..entry.senses.len() {
+        let value: f64 = 0.0
+        if entry.pooled {
+            value = shared + weigh(entry.models[0], features)
+            if entry.senses[j].role != "v" { value = -value }
+        } else { value = weigh(entry.models[j], features) }
+        if value > high {
+            high = value
+            best = j
+        }
+    }
+    parse_ipa(entry.senses[best].phones)
+}
+
+priv fn tags() -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for w in "to".split(" ") { out.insert(w.clone(), "TO") }
+    for w in "the a an this that these those every each no some any another such what which whose".split(" ") { out.insert(w.clone(), "DET") }
+    for w in "my your his her its our their".split(" ") { out.insert(w.clone(), "POSS") }
+    for w in "i you he she it we they who".split(" ") { out.insert(w.clone(), "SUBJ") }
+    for w in "me him us them".split(" ") { out.insert(w.clone(), "OBJ") }
+    for w in "will would shall should can could may might must 'll 'd won't can't cannot couldn't shouldn't wouldn't let's please".split(" ") { out.insert(w.clone(), "MODAL") }
+    for w in "do does did don't doesn't didn't".split(" ") { out.insert(w.clone(), "DO") }
+    for w in "am is are was were be been being isn't aren't wasn't weren't i'm you're we're they're he's she's it's that's there's".split(" ") { out.insert(w.clone(), "BE") }
+    for w in "have has had having haven't hasn't hadn't i've you've we've they've".split(" ") { out.insert(w.clone(), "HAVE") }
+    for w in "not never".split(" ") { out.insert(w.clone(), "NEG") }
+    for w in "of in on at by for from with into onto over under about after before between through during without within against among around across behind beside near upon toward towards as than like".split(" ") { out.insert(w.clone(), "PREP") }
+    for w in "and or but nor so yet if because although though while when where unless until since whether".split(" ") { out.insert(w.clone(), "CONJ") }
+    for w in "very too quite rather more most less least also just only even still always often sometimes usually again now then here there soon already almost".split(" ") { out.insert(w.clone(), "ADV") }
+    out
+}

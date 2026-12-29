@@ -63,7 +63,7 @@ function blood(batch, runs) {
   try {
     const input = join(dir, "input"), out = join(dir, "audio");
     writeFileSync(input, packed(batch, runs));
-    const times = execFileSync("./synth", [input, out], { encoding: "utf8" }).trim().split(/\s+/).map(Number);
+    const times = execFileSync("./synth", ["--packed", input, out], { encoding: "utf8" }).trim().split(/\s+/).map(Number);
     const bytes = readFileSync(out);
     let pos = 0;
     return batch.map((_, i) => {

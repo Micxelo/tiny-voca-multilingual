@@ -1,0 +1,108 @@
+namespace voca
+
+priv struct Direction {
+    input: Vec<f64>
+    recurrent: Vec<f64>
+    ib: Vec<f64>
+    rb: Vec<f64>
+}
+
+priv struct G2p {
+    letters: str
+    symbols: Vec<str>
+    embed: Vec<f64>
+    slot: Vec<f64>
+    directions: Vec<Direction>
+    output: Vec<f64>
+    bias: Vec<f64>
+}
+
+priv fn load_g2p(weights: Weights) -> G2p fails { NotFound, std.json.Bad } {
+    let data = weights.files.get("phonemizer/g2p.json")?
+    let settings = std.json.Cursor.new(data)
+    let symbols: Vec<str> = settings.field("symbols")?.decode()?
+    let directions: Vec<Direction> = []
+    if settings.field("layers")?.as_u64()? != 2 || settings.field("slots")?.as_u64()? != 2 ||
+        settings.field("convs")?.as_u64()? != 0 { fail NotFound {} }
+    for i in 0..4 {
+        let suffix = if i % 2 == 0 { "${i / 2}" } else { "${i / 2}_reverse" }
+        directions.push(Direction {
+            input: weights.g2p.get("gru__weight_ih_l$suffix")?,
+            recurrent: weights.g2p.get("gru__weight_hh_l$suffix")?,
+            ib: weights.g2p.get("gru__bias_ih_l$suffix")?,
+            rb: weights.g2p.get("gru__bias_hh_l$suffix")?
+        })
+    }
+    G2p { letters: settings.field("letters")?.as_str()?, symbols: move symbols,
+        embed: weights.g2p.get("embed__weight")?, slot: weights.g2p.get("slot")?,
+        directions: move directions, output: weights.g2p.get("out__weight")?, bias: weights.g2p.get("out__bias")? }
+}
+
+// The spelling network uses double accumulators throughout the GRUs.
+priv fn affine(x: [f64], weights: [f64], bias: [f64]) -> Vec<f64> {
+    let width = weights.len() / bias.len()
+    let rows = x.len() / width
+    let y: Vec<f64> = Vec.filled(rows * bias.len(), 0.0)
+    for t in 0..rows {
+        for o in 0..bias.len() {
+            let sum = bias[o]
+            for i in 0..width { sum += weights[o * width + i] * x[t * width + i] }
+            y[t * bias.len() + o] = sum
+        }
+    }
+    y
+}
+
+priv fn gru(x: [f64], rows: u64, d: Direction, side: u64, mut both: Vec<f64>) {
+    let size = d.rb.len() / 3
+    let inputs = affine(x, d.input, d.ib)
+    let state: Vec<f64> = Vec.filled(size, 0.0)
+    for n in 0..rows {
+        let t = if side == 0 { n } else { rows - n - 1 }
+        let recurrent = affine(state, d.recurrent, d.rb)
+        for i in 0..size {
+            let at = t * size * 3 + i
+            let reset = 1.0 / (1.0 + std.f64.exp(-(inputs[at] + recurrent[i])))
+            let update = 1.0 / (1.0 + std.f64.exp(-(inputs[at + size] + recurrent[i + size])))
+            let candidate = std.f64.tanh(inputs[at + 2 * size] + reset * recurrent[i + 2 * size])
+            state[i] = (1.0 - update) * candidate + update * state[i]
+            both[(2 * t + side) * size + i] = state[i]
+        }
+    }
+}
+
+priv fn predict(model: G2p, word: str) -> Vec<str> {
+    let x: Vec<f64> = []
+    let width = model.slot.len() / 2
+    for c in word.chars() {
+        let ch = ""
+        std.text.push_char(mut ch, c)
+        let pos = model.letters.find(ch) ?? model.letters.len()
+        if pos < model.letters.len() {
+            for j in 0..model.slot.len() {
+                x.push(model.embed[(pos + 1) * width + j % width] + model.slot[j])
+            }
+        }
+    }
+    let rows = x.len() / width
+    let out: Vec<str> = []
+    if rows == 0 || rows > 256 { return out }
+    for block in 0..2 {
+        let size = model.directions[2 * block].rb.len() / 3
+        let both: Vec<f64> = Vec.filled(rows * 2 * size, 0.0)
+        for side in 0..2 { gru(x, rows, model.directions[2 * block + side], side, mut both) }
+        x = move both
+    }
+    let logits = affine(x, model.output, model.bias)
+    let previous: u64 = 0
+    for t in 0..rows {
+        let at = t * model.bias.len()
+        let best: u64 = 0
+        for i in 1..model.bias.len() {
+            if logits[at + i] > logits[at + best] { best = i }
+        }
+        if best != 0 && best != previous { out.push(model.symbols[best - 1].clone()) }
+        previous = best
+    }
+    out
+}

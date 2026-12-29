@@ -1,0 +1,92 @@
+namespace voca
+
+priv fn is_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() { if !std.text.is_ascii_digit(s.byte(i)) { return false } }
+    true
+}
+
+// Consume a run only when the surrounding text or the grouping distinguishes
+// a phone or account number from an ordinary range.
+priv fn number_group(words: [str], start: u64, mut out: Vec<str>) -> u64 {
+    let pos = start
+    let prev = if start > 0 { std.text.lower(words[start - 1]) } else { "" }
+    let phone = "call dial phone telephone mobile fax tel".split(" ").contains(prev)
+    let account = "number quote card tracking reference account".split(" ").contains(prev) ||
+        (prev == "is" && start >= 2 && std.text.lower(words[start - 2]) == "number")
+    let plus = words[pos] == "+"
+    let bracket = words[pos] == "("
+    if plus || bracket { pos += 1 }
+    let groups: Vec<str> = []
+    let length: u64 = 0
+    let hyphens: u64 = 0
+    while pos < words.len() && is_digits(words[pos]) && words[pos].len() <= 4 {
+        groups.push(words[pos].clone())
+        length += words[pos].len()
+        pos += 1
+        if groups.len() == 1 && bracket {
+            if pos >= words.len() || words[pos] != ")" { return 0 }
+            pos += 1
+        }
+        if pos + 1 < words.len() && words[pos] == "-" && is_digits(words[pos + 1]) {
+            pos += 1
+            hyphens += 1
+        }
+    }
+    if groups.is_empty() { return 0 }
+    let telephone = phone || (length >= 7 && (plus || bracket || groups[0].len() == 3 || (groups[0] == "1" && length == 11)))
+    if !telephone && !account && hyphens < 2 { return 0 }
+    if length < 7 && !(phone && length >= 3) { return 0 }
+    for i in 0..groups.len() {
+        if i > 0 { out.push(",") }
+        let group = groups[i].clone()
+        let reading = if telephone && group.len() == 3 && group.ends_with("00") && !group.starts_with("0") {
+            cardinal(std.num.parse_u64(group) ?? 0)
+        } else if telephone { digits(group).replace("zero", "oh") } else { digits(group) }
+        for part in reading.split(" ") { out.push(part.clone()) }
+    }
+    pos - start
+}
+
+priv fn roman(raw: str, prev: str) -> str {
+    if prev.is_empty() || !std.text.is_ascii_upper(prev.byte(0)) { return "" }
+    let names = "I II III IV V VI VII VIII IX X XI XII XIII XIV XV XVI XVII XVIII XIX XX".split(" ")
+    for i in 1..names.len() {
+        if raw == names[i] {
+            if "war chapter part book volume act scene section phase type class level stage".split(" ").contains(std.text.lower(prev)) {
+                return cardinal(i + 1)
+            }
+            return "the ${ordinal(i + 1)}"
+        }
+    }
+    ""
+}
+
+priv fn stretched(e: English, word: str) -> str {
+    if word.len() < 4 || e.dict.contains(word) || word.len() != std.text.char_count(word) { return word.clone() }
+    for copies in 1..=2 {
+        let s = ""
+        let i: u64 = 0
+        while i < word.len() {
+            let j = i + 1
+            while j < word.len() && word.byte(i) == word.byte(j) { j += 1 }
+            let count = if j - i > 2 { copies } else { j - i }
+            s.push(word[i..i + count])
+            i = j
+        }
+        if e.dict.contains(s) || e.functions.contains(s) { return s }
+    }
+    word.clone()
+}
+
+priv fn day_first_dates(parts: [str]) -> bool {
+    for raw in parts {
+        let fields = raw.split("/")
+        if fields.len() == 2 {
+            let a = std.num.parse_u64(fields[0]) ?? 0
+            let b = std.num.parse_u64(fields[1]) ?? 0
+            if a > 12 && a <= 31 && b > 0 && b <= 12 { return true }
+        }
+    }
+    false
+}
